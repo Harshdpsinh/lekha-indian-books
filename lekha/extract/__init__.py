@@ -1,3 +1,5 @@
+import re
+
 from .classify import classify
 from .bank import parse_bank
 from .cards import parse_card
@@ -24,14 +26,18 @@ def extract(text: str, filename: str, own_gstin: str, rules: list | None = None,
         if not r.get("category"):
             r["category"] = categorise(r.get("description") or "")
         r["confidence"] = 0.36 if r.get("category") == "Uncategorised" else 0.8
-        if "tds" in (r.get("description") or "").lower():
-            r["tds"] = r.get("amount")
-            r["category"] = "Tax"
-        if re_div(r.get("description") or ""):
+        desc = r.get("description") or ""
+        if re_div(desc):
             r["category"] = "Dividend"
+        elif re.search(r"\btds\b|tax deducted", desc, re.I):
+            # A TDS line is tax. Only a TDS *credit/refund* line's amount is TDS itself;
+            # never record a whole payment as TDS.
+            r["category"] = "Tax"
+            if r.get("direction") == "credit" or re.search(r"\btds\s*(amt|amount|deducted)\b", desc, re.I):
+                r["tds"] = r.get("amount")
     rows = apply_rules(rows, rules or [])
     return {"meta": kind, "rows": rows}
 
 def re_div(desc: str) -> bool:
     d = desc.lower()
-    return "dividend" in d or d.startswith("div ")
+    return "dividend" in d or bool(re.match(r"div[\s/-]", d))

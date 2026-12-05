@@ -7,7 +7,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import date
 from decimal import Decimal
-from lekha.accounting import _connect, _audit
+from lekha.accounting import _connect, _audit, ensure_open
 
 DDL = """
 CREATE TABLE IF NOT EXISTS reconciliation_allocations (
@@ -26,9 +26,14 @@ CREATE TABLE IF NOT EXISTS statement_balance_checks (
 );
 """
 
+_READY=set()
+
 def _db(path=None):
     con=_connect(path)
-    con.executescript(DDL)
+    key=str(path)
+    if key not in _READY:
+        con.executescript(DDL)
+        _READY.add(key)
     return con
 
 def _line(con,line_id):
@@ -68,7 +73,11 @@ def allocate(line_id,journal_id,amount_paise=None,path=None):
         other_side="credit" if allowed_side=="debit" else "debit"
         if journal[other_side] > 0 or journal[allowed_side] <= 0:
             raise ValueError("Journal bank/card side conflicts with statement direction")
-        allocated=int(amount_paise if amount_paise is not None else line["amount_paise"])
+        ensure_open(con,line["book_id"],line["txn_date"])
+        raw=amount_paise if amount_paise is not None else line["amount_paise"]
+        if isinstance(raw,float) and not raw.is_integer():
+            raise ValueError("Allocation must be a whole number of paise")
+        allocated=int(raw)
         if allocated<=0:
             raise ValueError("Allocation must be positive")
         line_used=con.execute("SELECT COALESCE(SUM(allocated_paise),0) FROM reconciliation_allocations WHERE line_id=?",
@@ -88,6 +97,9 @@ def allocate(line_id,journal_id,amount_paise=None,path=None):
 
 def undo(line_id,journal_id,path=None):
     with _db(path) as con:
+        line=_line(con,line_id)
+        if line is not None:
+            ensure_open(con,line["book_id"],line["txn_date"])
         cur=con.execute("DELETE FROM reconciliation_allocations WHERE line_id=? AND journal_id=?",
                         (line_id,journal_id))
         if cur.rowcount!=1:
@@ -120,16 +132,26 @@ def candidates(book_id,account_id,line_id,max_days=3,path=None):
         if not line or line["book_id"]!=book_id or line["account_id"]!=account_id:
             raise ValueError("Unknown line for book/account")
         ac=con.execute("SELECT type FROM accounts WHERE account_id=?",(account_id,)).fetchone()
+        if ac is None:
+            raise ValueError("Unknown account")
         side=("debit" if line["direction"]=="credit" else "credit") if ac["type"]=="asset" else ("credit" if line["direction"]=="credit" else "debit")
         rows=con.execute("""SELECT h.journal_id,h.posting_date,h.memo,
-              SUM(l.debit_paise) AS debit,SUM(l.credit_paise) AS credit
+              SUM(l.debit_paise) AS debit,SUM(l.credit_paise) AS credit,
+              COALESCE((SELECT SUM(r.allocated_paise) FROM reconciliation_allocations r
+                 JOIN statement_lines s ON r.line_id=s.line_id
+                 JOIN statement_imports i ON s.import_id=i.import_id
+                 WHERE r.journal_id=h.journal_id AND i.account_id=?),0) AS used
               FROM journal_headers h JOIN journal_lines l ON h.journal_id=l.journal_id
               WHERE h.book_id=? AND l.account_id=?
-              GROUP BY h.journal_id""",(book_id,account_id)).fetchall()
+              GROUP BY h.journal_id""",(account_id,book_id,account_id)).fetchall()
+        line_used=con.execute("SELECT COALESCE(SUM(allocated_paise),0) FROM reconciliation_allocations WHERE line_id=?",
+                              (line_id,)).fetchone()[0]
+    remaining=line["amount_paise"]-line_used
     out=[]
     for row in rows:
         delta=abs((date.fromisoformat(row["posting_date"])-date.fromisoformat(line["txn_date"])).days)
-        if delta<=max_days and row[side]==line["amount_paise"]:
+        # Skip journals already fully reconciled; compare against what is still open on both sides.
+        if remaining>0 and delta<=max_days and row[side]-row["used"]==remaining:
             out.append({"journal_id":row["journal_id"],"posting_date":row["posting_date"],
                         "memo":row["memo"],"date_gap_days":delta})
     return sorted(out,key=lambda v:(v["date_gap_days"],v["journal_id"]))
@@ -143,7 +165,12 @@ def balance_check(import_id,opening_paise,closing_paise,path=None):
                        WHERE import_id=?""",(import_id,)).fetchall()
         if not rows:
             raise ValueError("Import has no statement rows")
+        acct=con.execute("""SELECT a.type FROM statement_imports i JOIN accounts a
+                            ON a.account_id=i.account_id WHERE i.import_id=?""",(import_id,)).fetchone()
         movement=sum((r["amount_paise"] if r["direction"]=="credit" else -r["amount_paise"]) for r in rows)
+        if acct and acct["type"]=="liability":
+            # Credit card: balances are amounts owed; purchases (debits) increase them.
+            movement=-movement
         calculated=opening+movement
         con.execute("INSERT INTO statement_balance_checks(import_id,opening_paise,closing_paise) VALUES (?,?,?)",
                     (import_id,opening,closing))

@@ -14,12 +14,12 @@ from lekha.excel import write_ca_pack, write_csv
 from lekha.memory import remember, tail
 from lekha.db import upsert_rows, load_rows, load_rules, save_rule, recategorise
 from lekha.pdf import read_upload, institution_of, NeedPassword
-from lekha.vault import load as vault_load
+from lekha import vault
 from lekha.spend import token_of, CATS
 
 st.set_page_config(page_title="Lekha", layout="wide")
 st.title("Lekha — Indian books")
-st.caption("Bank imports are provisional. Legacy PDF passwords are in PLAINTEXT at ~/.lekha/pdf_tries.txt; use only on a trusted local computer.")
+st.caption("Bank imports are provisional. PDF passwords are kept only in your encrypted vault (unlock it in the sidebar) or for this session.")
 
 ent = Entity()
 missing = ent.validate()
@@ -31,23 +31,36 @@ if "vault" not in st.session_state:
 if "pw_cache" not in st.session_state:
     st.session_state.pw_cache = {}
 
-TRIES = Path.home() / ".lekha" / "pdf_tries.txt"
-SEED = []  # No personal/password guesses in a public repository.
+# Old versions kept PDF passwords in plaintext here. They are moved into the
+# encrypted vault the first time it is unlocked, and the plaintext file is deleted.
+LEGACY_TRIES = Path.home() / ".lekha" / "pdf_tries.txt"
+OUT = Path.home() / ".lekha" / "out"
 
-def load_tries() -> list[str]:
-    TRIES.parent.mkdir(parents=True, exist_ok=True)
-    if not TRIES.exists():
-        TRIES.write_text("\n".join(SEED) + "\n", encoding="utf-8")
-    return [ln.strip() for ln in TRIES.read_text(encoding="utf-8").splitlines() if ln.strip()]
-
-def save_tries(lines: list[str]) -> None:
-    TRIES.parent.mkdir(parents=True, exist_ok=True)
-    uniq = []
+def _uniq(lines: list[str]) -> list[str]:
+    out = []
     for x in lines:
         x = x.strip()
-        if x and x not in uniq:
-            uniq.append(x)
-    TRIES.write_text("\n".join(uniq) + ("\n" if uniq else ""), encoding="utf-8")
+        if x and x not in out:
+            out.append(x)
+    return out
+
+def load_tries() -> list[str]:
+    """Passwords from the unlocked vault plus any typed in this session (memory only)."""
+    saved = [v for k, v in st.session_state.vault.items() if k.startswith("pdfpw:")]
+    return _uniq(saved + st.session_state.get("session_pw", []))
+
+def save_tries(lines: list[str]) -> bool:
+    """Persist only when the vault is unlocked; otherwise keep for this session."""
+    lines = _uniq(lines)
+    st.session_state["session_pw"] = lines
+    phrase = st.session_state.get("phrase")
+    if not phrase:
+        return False
+    data = {k: v for k, v in st.session_state.vault.items() if not k.startswith("pdfpw:")}
+    data.update({f"pdfpw:{i}": pw for i, pw in enumerate(lines)})
+    vault.save(phrase, data)
+    st.session_state.vault = data
+    return True
 
 tries = load_tries()
 
@@ -64,27 +77,46 @@ LANES = [
 
 with st.sidebar:
     st.subheader("Range")
-    fy = st.selectbox("FY", ["all", "2025-26", "2026-27", "2027-28"], index=2)
-    month = st.text_input("Month YYYY-MM (or all)", "all")
+    import datetime as _dt
+    _today = _dt.date.today()
+    _cur = _today.year if _today.month >= 4 else _today.year - 1
+    _fys = [f"{y}-{str(y + 1)[2:]}" for y in range(_cur + 1, _cur - 7, -1)]
+    fy = st.selectbox("FY", ["all"] + _fys, index=2)
+    month = st.text_input("Month YYYY-MM (or all)", "all").strip()
+    if month != "all" and not __import__("re").fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        st.warning("Month must look like 2026-06; showing all months.")
+        month = "all"
     start = st.date_input("From", value=None)
     end = st.date_input("To", value=None)
-    st.subheader("PDF passwords")
-    st.caption("WARNING: saved PDF passwords are NOT ENCRYPTED. Never expose this workflow on a public server.")
-    edited = st.text_area("One per line", value="\n".join(tries), height=140)
-    if st.button("Save passwords"):
-        save_tries(edited.splitlines())
-        st.success("Saved")
-        st.rerun()
     st.subheader("Vault")
     phrase = st.text_input("Passphrase", type="password")
-    if st.button("Unlock vault") and phrase:
+    if st.button("Unlock vault" if vault.exists() else "Create vault") and phrase:
         try:
-            st.session_state.vault = vault_load(phrase)
-            st.success("Unlocked")
-        except Exception:
-            st.session_state.vault = {}
-            st.info("New vault — passwords you save will create it.")
+            st.session_state.vault = vault.load(phrase)
             st.session_state["phrase"] = phrase
+            st.success("Unlocked")
+        except vault.WrongPassphrase:
+            # Never treat a typo as a new vault: that would overwrite the real one.
+            st.error("Wrong passphrase. The vault was not changed.")
+        except FileNotFoundError:
+            st.session_state.vault = {}
+            st.session_state["phrase"] = phrase
+            vault.save(phrase, {})
+            st.success("New vault created.")
+        if st.session_state.get("phrase") and LEGACY_TRIES.exists():
+            legacy = [ln.strip() for ln in LEGACY_TRIES.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            save_tries(load_tries() + legacy)
+            LEGACY_TRIES.unlink()
+            st.info(f"Moved {len(legacy)} old plaintext PDF passwords into the encrypted vault and deleted the plaintext file.")
+    st.subheader("PDF passwords")
+    unlocked = bool(st.session_state.get("phrase"))
+    st.caption("Stored encrypted in the vault." if unlocked else "Vault locked: passwords are kept for this session only.")
+    if LEGACY_TRIES.exists():
+        st.warning("An old plaintext password file exists. Unlock or create the vault to encrypt it.")
+    edited = st.text_area("One per line", value="\n".join(load_tries()), height=120)
+    if st.button("Save passwords"):
+        st.success("Saved to vault" if save_tries(edited.splitlines()) else "Kept for this session (unlock the vault to save)")
+        st.rerun()
 
 rows = load_rows(
     fy=fy,
@@ -111,7 +143,12 @@ def ingest_files(files, hint: str, key_pw: str):
         return
     extra = st.text_input("Extra password if a file still fails", type="password", key=key_pw)
     live = load_tries()
+    done = st.session_state.setdefault("ingested", set())
     for f in files:
+        # Streamlit keeps uploaded files across reruns; process each upload once.
+        token = (hint, f.name, f.size, getattr(f, "file_id", None))
+        if token in done:
+            continue
         inst = institution_of(f.name).lower()
         mapped = st.session_state.pw_cache.get(inst) or st.session_state.vault.get(f"docpw:{inst}")
         passwords = [p for p in [extra, mapped] + live if p]
@@ -126,6 +163,7 @@ def ingest_files(files, hint: str, key_pw: str):
         result = extract(text, f.name, ent.gstin, load_rules(), hint=hint)
         added, skipped = upsert_rows(result["rows"])
         remember("ingest", f"{f.name}: {added} new, {skipped} skipped")
+        done.add(token)
         if extra:
             st.session_state.pw_cache[inst] = extra
             save_tries(live + [extra])
@@ -165,14 +203,14 @@ with tabs[len(LANES)+1]:
 
 with tabs[len(LANES)+2]:
     if st.button("Write CA xlsx"):
-        out = write_ca_pack(rows, Path("out") / "lekha.xlsx", ent.__dict__)
+        out = write_ca_pack(rows, OUT / "lekha.xlsx", ent.__dict__)
         remember("export", str(out))
-        st.success(out)
-        st.download_button("Download Excel", data=open(out, "rb").read(), file_name="lekha.xlsx")
+        st.success(str(out))
+        st.download_button("Download Excel", data=out.read_bytes(), file_name="lekha.xlsx")
     if st.button("Write CSV"):
-        out = write_csv(rows, Path("out") / "lekha.csv")
+        out = write_csv(rows, OUT / "lekha.csv")
         remember("export", str(out))
-        st.download_button("Download CSV", data=open(out, "rb").read(), file_name="lekha.csv")
+        st.download_button("Download CSV", data=out.read_bytes(), file_name="lekha.csv")
     st.caption(f"SQLite: {Path.home() / '.lekha' / 'books.sqlite'}")
 
 st.subheader("Memory")
