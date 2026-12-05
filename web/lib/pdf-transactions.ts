@@ -1,6 +1,6 @@
 import type { ImportRow } from "./processing";
 
-export type PdfResult={rows:ImportRow[];issues:string[];format:string};
+export type PdfResult={rows:ImportRow[];issues:string[];format:string;opening_paise?:number|null;closing_paise?:number|null};
 type Cell={x:number;s:string};
 export type PositionedLine={y:number;cells:Cell[]};
 const DATE=/^\d{1,2}[.\/-]\d{1,2}[.\/-](?:\d{2}|\d{4})$/;
@@ -18,8 +18,25 @@ function paise(text:string):number|null{
  if(!/^\d+(?:\.\d{1,2})?$/.test(raw))return null;
  const v=Math.round(Number(raw)*100);return Number.isSafeInteger(v)?v:null;
 }
-const TAIL=/\s+([\d,]+\.\d{2})\s*$/;
-function tail(text:string){const m=text.match(TAIL);return m?{rest:text.slice(0,m.index).trim(),value:paise(m[1])}:null}
+const TAIL=/\s+(?:₹\s*)?([\d,]+\.\d{2})\s*(Cr|CR|Dr|DR|C|D)?\.?\s*$/;
+function tail(text:string){const m=text.match(TAIL);return m?{rest:text.slice(0,m.index).trim(),value:paise(m[1]),suffix:(m[2]||"").toUpperCase()}:null}
+const CARD_CREDIT=/PAYMENT RECEIVED|THANK YOU|REFUND|REVERSAL|CASHBACK|CREDIT ADJ|AUTOPAY|BBPS PAYMENT/i;
+
+/** Opening/closing balance printed on the statement (summary lines). */
+export function statementBalances(lines:string[],kind:"bank"|"credit_card"|"upi"){
+ const find=(re:RegExp)=>{
+  for(let i=0;i<lines.length;i++){
+   if(!re.test(lines[i]))continue;
+   for(const l of [lines[i],lines[i+1]??""]){
+    const nums=[...l.matchAll(/(-?[\d,]+\.\d{2})\s*(Cr|CR|Dr|DR)?/g)];
+    if(nums.length){const n=nums[nums.length-1];const v=paise(n[1].replace("-",""));if(v===null)continue;const neg=n[1].startsWith("-")||(kind==="bank"&&/DR/i.test(n[2]||""))||(kind==="credit_card"&&/CR/i.test(n[2]||""));return neg?-v:v}
+   }
+  }
+  return null;
+ };
+ if(kind==="credit_card")return {opening:find(/previous (statement )?balance|opening balance|last statement balance/i),closing:find(/total (amount )?due|closing balance|current balance|total outstanding/i)};
+ return {opening:find(/opening balance|balance b\/?f|brought forward/i),closing:find(/closing balance|balance c\/?f|carried forward/i)};
+}
 const isDate=(text:string)=>DATE.test(text.trim());
 const join=(cells:Cell[])=>cells.map(c=>c.s).join(" ").replace(/\s+/g," ").trim();
 
@@ -31,25 +48,32 @@ export function parsePdfLines(lines:string[],kind:"bank"|"credit_card"|"upi"):Pd
  const card=kind==="credit_card"&&/(statement|card|transaction)/.test(intro);
  if(!bank&&!card)return {rows:[],issues:["Unrecognized PDF statement layout. No transactions imported."],format:"unrecognized"};
  const rows:ImportRow[]=[],issues:string[]=[];let skipped=0;
+ const bal=statementBalances(all,kind);let prevBalance:number|null=bal.opening;
  for(const line of all){
   const m=line.match(/^(?:\d+\s+)?(\d{1,2}[.\/-]\d{1,2}[.\/-](?:\d{2}|\d{4}))\s+(.+)$/);
   if(!m)continue;
   const date=iso(m[1]);if(!date){skipped++;continue}
-  const amounts:number[]=[];let rest=m[2];
-  for(let n=0;n<(bank?3:1);n++){const x=tail(rest);if(!x||x.value===null)break;rest=x.rest;amounts.unshift(x.value)}
+  if(rows.length&&rows[rows.length-1].balance_paise!=null)prevBalance=rows[rows.length-1].balance_paise!;
+  const amounts:number[]=[];let rest=m[2];let lastSuffix="";
+  for(let n=0;n<(bank?3:1);n++){const x=tail(rest);if(!x||x.value===null)break;if(n===0)lastSuffix=x.suffix;rest=x.rest;amounts.unshift(x.value)}
   if(!rest||/^(opening|closing|balance|total)/i.test(rest))continue;
   if(bank&&amounts.length===3){
    const [debit,credit]=amounts;
    if((debit>0)===(credit>0)){skipped++;continue}
-   rows.push({txn_date:date,description:rest,amount_paise:debit||credit,direction:credit>0?"credit":"debit",reference:null});
+   rows.push({txn_date:date,description:rest,amount_paise:debit||credit,direction:credit>0?"credit":"debit",reference:null,balance_paise:amounts[2]});
+  }else if(bank&&amounts.length===2&&prevBalance!==null){
+   // Two numbers: amount + running balance. Direction from the balance movement.
+   const [amount,balance]=amounts;const delta=balance-prevBalance;
+   if(Math.abs(delta)!==amount){skipped++;prevBalance=balance;continue}
+   rows.push({txn_date:date,description:rest,amount_paise:amount,direction:delta>0?"credit":"debit",reference:null,balance_paise:balance});
   }else if(card&&amounts.length===1&&amounts[0]>0){
-   rows.push({txn_date:date,description:rest,amount_paise:amounts[0],direction:"debit",reference:null});
+   rows.push({txn_date:date,description:rest,amount_paise:amounts[0],direction:lastSuffix==="CR"||lastSuffix==="C"||CARD_CREDIT.test(rest)?"credit":"debit",reference:null});
   }else skipped++;
  }
  if(skipped)issues.push(skipped+" dated rows were ambiguous and skipped.");
  if(rows.length)issues.push("PDF table interpretation requires comparison against source statement balances.");
  if(!rows.length)issues.push("No safely recognized transactions. Scanned/image PDFs require OCR.");
- return {rows,issues,format:bank?"bank-three-column":"credit-card"};
+ return {rows,issues,format:bank?"bank-three-column":"credit-card",opening_paise:bal.opening,closing_paise:bal.closing};
 }
 
 function headerPosition(lines:PositionedLine[],terms:RegExp):number|null{
@@ -69,16 +93,23 @@ export function parsePositionedBank(lines:PositionedLine[]):PdfResult{
   return {rows:[],issues:["Bank statement requires withdrawal, deposit and balance columns with text positions."],format:"unrecognized"};
  }
  const debitBoundary=(withdrawal+deposit)/2,creditBoundary=(deposit+balance)/2;
+ let prevBalance:number|null=null,lastBalance:number|null=null,firstBalance:{balance:number;debit:number;credit:number}|null=null;
  const rows:ImportRow[]=[],issues:string[]=[];let dated=0,skipped=0;
  type Item={date:string;desc:string[];debit:number|null;credit:number|null;balance:number|null};
  let current:Item|null=null;
  const finish=()=>{
   if(!current)return;
   const d=current,description=d.desc.join(" ").replace(/\s+/g," ").trim();
-  if(!description||/^(opening|closing|balance|total|b\/f|c\/f)\b/i.test(description)){current=null;return}
-  const debit=d.debit??0,credit=d.credit??0;
+  if(!description||/^(opening|closing|balance|total|b\/f|c\/f)\b/i.test(description)){if(/^(opening|b\/f|balance b)/i.test(description)&&d.balance!==null)prevBalance=d.balance;current=null;return}
+  let debit=d.debit??0,credit=d.credit??0;
+  // Running balance is the most reliable signal for direction when it is printed.
+  if(d.balance!==null&&prevBalance!==null){
+   const delta=d.balance-prevBalance,amount=debit||credit;
+   if(amount&&Math.abs(delta)===amount){debit=delta<0?amount:0;credit=delta>0?amount:0}
+  }
+  if(d.balance!==null){if(firstBalance===null)firstBalance={balance:d.balance,debit,credit};prevBalance=d.balance;lastBalance=d.balance}
   if((debit>0)===(credit>0)){skipped++;current=null;return}
-  rows.push({txn_date:d.date,description,amount_paise:debit||credit,direction:credit>0?"credit":"debit",reference:null});
+  rows.push({txn_date:d.date,description,amount_paise:debit||credit,direction:credit>0?"credit":"debit",reference:null,balance_paise:d.balance});
   current=null;
  };
  for(const line of lines){
@@ -109,7 +140,9 @@ export function parsePositionedBank(lines:PositionedLine[]):PdfResult{
  if(skipped&&dated===rows.length)issues.push(skipped+" rows skipped.");
  if(rows.length)issues.push("Review PDF transaction directions and reconcile source opening/closing balance before finalising.");
  if(!rows.length)issues.push("No safely recognized bank transactions. Check statement headings or upload CSV/XLSX.");
- return {rows,issues,format:"bank-positioned-columns"};
+ const fb=firstBalance as {balance:number;debit:number;credit:number}|null;
+ const opening=fb?fb.balance-fb.credit+fb.debit:null;
+ return {rows,issues,format:"bank-positioned-columns",opening_paise:opening,closing_paise:lastBalance};
 }
 
 export async function parsePdf(file:File,kind:"bank"|"credit_card"|"upi",password?:string):Promise<PdfResult>{
@@ -139,9 +172,10 @@ export async function parsePdf(file:File,kind:"bank"|"credit_card"|"upi",passwor
    }
   }
  }finally{await pdf.destroy()}
+ const printed=statementBalances(textLines,kind);
  if(kind==="bank"||kind==="upi"){
   const result=parsePositionedBank(positioned);
-  if(result.rows.length)return result;
+  if(result.rows.length)return {...result,opening_paise:printed.opening??result.opening_paise,closing_paise:printed.closing??result.closing_paise};
   const plain=parsePdfLines(textLines,kind);
   if(plain.rows.length)return plain;
   return {rows:[],issues:[...result.issues,...plain.issues],format:"unrecognized"};

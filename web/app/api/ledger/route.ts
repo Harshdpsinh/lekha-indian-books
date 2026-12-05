@@ -1,24 +1,145 @@
-import {NextRequest,NextResponse} from "next/server";
-import {randomUUID} from "node:crypto";
-import {authorized,configured,owner,sameOrigin,tables,readTable,mutate,validPath,objectPath,del,type RecordRow} from "@/lib/ledger-server";
-export const runtime="nodejs";
-export const dynamic="force-dynamic";
-const reply=(data:unknown=null,error:string|null=null,status=200)=>NextResponse.json({data,error:error?{message:error}:null},{status,headers:{"Cache-Control":"private, no-store"}});
-const unique:Record<string,string[]>={transactions:["user_id","fingerprint"],documents:["id"],document_periods:["user_id","document_id","month"],invoices:["user_id","kind","invoice_no","party"],commission_settlements:["user_id","payer","invoice_no"],accounts:["user_id","label","entity"]};
-function matches(row:RecordRow,filters:any[]){return filters.every(f=>typeof f.key==="string"&&(f.in?Array.isArray(f.value)&&f.value.includes(row[f.key]):row[f.key]===f.value))}
-export async function POST(req:NextRequest){
- if(!sameOrigin(req))return reply(null,"Invalid origin",403);
- try{
-  const q=await req.json();
-  if(q.action==="session")return reply({user:authorized(req)?owner:null,configured:configured()});
-  if(q.action==="login"||q.action==="logout")return reply(null,"Access is managed by Vercel Authentication.",400);
-  if(!authorized(req))return reply(null,"Sign in required",401);
-  if(q.action==="removeFiles"){if(!Array.isArray(q.paths)||!q.paths.every(validPath))return reply(null,"Invalid path",400);await del(q.paths.map(objectPath));return reply([])}
-  if(!tables.includes(q.table))return reply(null,"Unknown table",400);
-  const filters=Array.isArray(q.filters)?q.filters:[];
-  if(q.action==="select"){const {rows}=await readTable(q.table);let result=rows.filter(r=>r.user_id===owner.id&&matches(r,filters));if(q.order){const k=q.order.key,dir=q.order.ascending?1:-1;result.sort((a,b)=>String(a[k]??"").localeCompare(String(b[k]??""))*dir||String(a.id??"").localeCompare(String(b.id??"")))}if(q.range){const a=Math.max(0,Number(q.range.from)||0),b=Math.min(a+999,Number(q.range.to)||0);result=result.slice(a,b+1)}return reply(result)}
-  if(q.action==="insert"||q.action==="upsert"){const incoming=(Array.isArray(q.data)?q.data:[q.data]).map((r:RecordRow)=>({...r,user_id:owner.id,id:r.id||randomUUID(),created_at:r.created_at||new Date().toISOString()}));await mutate(q.table,rows=>{const out=[...rows];for(const r of incoming){const keys=unique[q.table];const i=out.findIndex(x=>keys.every(k=>x[k]===r[k]));if(i>=0){if(q.action==="insert")throw new Error("Duplicate record");if(!q.options?.ignoreDuplicates)out[i]={...out[i],...r,id:out[i].id}}else out.push(r)}return out});return reply(incoming)}
-  if(q.action==="update"){if(!filters.length)return reply(null,"Update requires a filter",400);const {id,user_id,created_at,...updates}=q.data;await mutate(q.table,rows=>rows.map(r=>r.user_id===owner.id&&matches(r,filters)?{...r,...updates}:r));return reply([])}
-  return reply(null,"Unknown operation",400)
- }catch(e){return reply(null,e instanceof Error&&e.message==="Duplicate record"?"Duplicate record":"Ledger operation failed; retry without re-uploading originals.",500)}
+import { NextRequest, NextResponse } from "next/server";
+import { randomUUID } from "node:crypto";
+import {
+  OWNER_ID,
+  TABLES,
+  authorized,
+  deleteFiles,
+  mode,
+  mutate,
+  readTable,
+  sameOrigin,
+  type Row,
+  type Table,
+} from "@/lib/store";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const NO_STORE = { "Cache-Control": "private, no-store" };
+const ok = (data: unknown) => NextResponse.json({ data, error: null }, { headers: NO_STORE });
+const fail = (message: string, status = 400) =>
+  NextResponse.json({ data: null, error: { message } }, { status, headers: NO_STORE });
+
+/** Natural keys used for de-duplication on upsert. Every table also has `id`. */
+const NATURAL_KEY: Partial<Record<Table, string[]>> = {
+  transactions: ["fingerprint"],
+  invoices: ["kind", "invoice_no", "party"],
+  documents: ["file_hash"],
+};
+
+const LOAD_TABLES: Table[] = ["transactions", "invoices", "documents", "journals", "settings"];
+
+function sameKey(a: Row, b: Row, keys: string[]) {
+  return keys.every((k) => a[k] !== undefined && a[k] !== null && a[k] !== "" && String(a[k]).toLowerCase() === String(b[k]).toLowerCase());
+}
+
+export async function POST(req: NextRequest) {
+  if (!sameOrigin(req)) return fail("Invalid origin", 403);
+  let q: any;
+  try {
+    q = await req.json();
+  } catch {
+    return fail("Invalid JSON");
+  }
+
+  if (q.action === "session") {
+    return ok({ mode: mode(), authorized: authorized(req) });
+  }
+  if (!authorized(req)) {
+    return fail(
+      mode() === "unconfigured"
+        ? "Storage is not configured. Add Vercel Blob storage to this project."
+        : "This site only answers on its protected address.",
+      401,
+    );
+  }
+
+  try {
+    if (q.action === "load") {
+      const entries = await Promise.all(LOAD_TABLES.map(async (t) => [t, (await readTable(t)).filter((r) => r.user_id === OWNER_ID && r.id !== "pdf-password-vault")] as const));
+      return ok(Object.fromEntries(entries));
+    }
+
+    const table = q.table as Table;
+    if (!TABLES.includes(table)) return fail("Unknown table");
+
+    if (q.action === "upsert") {
+      const incoming: Row[] = (Array.isArray(q.rows) ? q.rows : [q.rows]).filter((r: unknown) => r && typeof r === "object");
+      if (!incoming.length) return ok({ rows: [], inserted: 0, skipped: 0 });
+      const onlyNew = q.onlyNew === true;
+      const result = await mutate(table, (rows) => {
+        const out = [...rows];
+        const stored: Row[] = [];
+        let inserted = 0,
+          skipped = 0;
+        for (const raw of incoming) {
+          const { user_id: _u, ...data } = raw;
+          const keys = NATURAL_KEY[table];
+          let i = data.id ? out.findIndex((x) => x.id === data.id) : -1;
+          if (i < 0 && keys) i = out.findIndex((x) => x.user_id === OWNER_ID && sameKey(x, data, keys));
+          if (i >= 0) {
+            if (onlyNew) {
+              skipped++;
+              stored.push(out[i]); // return the stored id, never a new one
+              continue;
+            }
+            out[i] = { ...out[i], ...data, id: out[i].id, user_id: OWNER_ID, created_at: out[i].created_at };
+            stored.push(out[i]);
+          } else {
+            const row = { ...data, id: data.id || randomUUID(), user_id: OWNER_ID, created_at: data.created_at || new Date().toISOString() };
+            out.push(row);
+            stored.push(row);
+            inserted++;
+          }
+        }
+        return { rows: out, result: { rows: stored, inserted, skipped } };
+      });
+      return ok(result);
+    }
+
+    if (q.action === "update") {
+      const ids: string[] = Array.isArray(q.ids) ? q.ids.map(String) : [];
+      if (!ids.length || !q.patch || typeof q.patch !== "object") return fail("Update needs ids and patch");
+      const { id: _i, user_id: _u, created_at: _c, ...patch } = q.patch;
+      const set = new Set(ids);
+      const count = await mutate(table, (rows) => {
+        let n = 0;
+        const out = rows.map((r) => (r.user_id === OWNER_ID && set.has(r.id) ? (n++, { ...r, ...patch, updated_at: new Date().toISOString() }) : r));
+        return { rows: out, result: n };
+      });
+      return ok({ updated: count });
+    }
+
+    if (q.action === "delete") {
+      if (table === "journals") return fail("Posted journals cannot be deleted; post a reversal instead.");
+      const ids = new Set<string>(Array.isArray(q.ids) ? q.ids.map(String) : []);
+      const count = await mutate(table, (rows) => {
+        const out = rows.filter((r) => !(r.user_id === OWNER_ID && ids.has(r.id)));
+        return { rows: out, result: rows.length - out.length };
+      });
+      return ok({ deleted: count });
+    }
+
+    if (q.action === "deleteDocument") {
+      const id = String(q.id || "");
+      const docs = await readTable("documents");
+      const doc = docs.find((d) => d.id === id && d.user_id === OWNER_ID);
+      if (!doc) return fail("Document not found", 404);
+      const removeFrom = async (t: Table) =>
+        mutate(t, (rows) => {
+          const out = rows.filter((r) => !(r.user_id === OWNER_ID && r.source_document_id === id));
+          return { rows: out, result: rows.length - out.length };
+        });
+      const [txns, invoices] = [await removeFrom("transactions"), await removeFrom("invoices")];
+      await mutate("documents", (rows) => ({ rows: rows.filter((r) => r.id !== id) }));
+      if (doc.storage_path) await deleteFiles([doc.storage_path]).catch(() => undefined);
+      return ok({ transactions: txns, invoices });
+    }
+
+    return fail("Unknown operation");
+  } catch (e) {
+    console.error("ledger", q?.action, e);
+    return fail("Ledger operation failed; please retry.", 500);
+  }
 }
