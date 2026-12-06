@@ -184,3 +184,12 @@ input.tiny { width: 70px; padding: 4px 6px; }
   .rank-row { grid-template-columns: 100px 1fr 90px; }
   .jline { grid-template-columns: 1fr 90px 90px; }
 }
+
+/* review queue */
+.review { border: 1px solid #fde68a; }
+.review tr.sub td { background: #fffdf5; }
+.tag-in { background: #dcfce7; color: #166534; }
+.tag-out { background: #fee2e2; color: #991b1b; }
+input.small-input { padding: 4px 6px; width: 160px; }
+.cat-list { columns: 3 220px; column-gap: 24px; font-size: .86rem; }
+.cat-list div { break-inside: avoid; padding: 2px 0; }

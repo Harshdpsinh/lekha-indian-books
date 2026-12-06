@@ -158,7 +158,7 @@ export async function ingestFile(file: File, opt: UploadOptions, data: LedgerDat
         file: name,
         ok: true,
         status: `${kind === "credit_card" ? "Card" : "Bank"} statement · ${account} · ${saved.inserted} new transactions${saved.skipped ? `, ${saved.skipped} already present` : ""}`,
-        details: [...details, ...(uncategorised ? [`${uncategorised} not auto-categorised yet — check Dashboard → Transactions`] : []), ...issues],
+        details: [...details, ...(uncategorised ? [`${uncategorised} need a category — choose it below`] : []), ...issues],
       };
     }
 

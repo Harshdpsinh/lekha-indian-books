@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import type { LedgerData } from "@/lib/api";
 import * as api from "@/lib/api";
 import { outstanding, type Filter, gstSummary } from "@/lib/accounting";
-import { CATEGORY_DEFS } from "@/lib/categories";
+import { allCategories } from "@/lib/categories";
 import { money, monthLabel, paisa, type Invoice } from "@/lib/types";
 
 type Gst = ReturnType<typeof gstSummary>;
@@ -209,7 +209,7 @@ export default function InvoicesTab({ data, gst, f, reload }: { data: LedgerData
                 Category
                 <select value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
                   <option value="">{form.kind === "sale" ? "Sales" : "Purchases"}</option>
-                  {CATEGORY_DEFS.filter((c) => c.group === (form.kind === "sale" ? "Income" : "Expense")).map((c) => (
+                  {allCategories().filter((c) => c.group === (form.kind === "sale" ? "Income" : "Expense")).map((c) => (
                     <option key={c.name}>{c.name}</option>
                   ))}
                 </select>

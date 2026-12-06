@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import type { LedgerData } from "@/lib/api";
 import * as api from "@/lib/api";
 import { accountName, balanceSheet, ledger, profitAndLoss, trialBalance, type AccountBalance, type Filter, type Posting } from "@/lib/accounting";
-import { CATEGORY_DEFS, categoryAccount } from "@/lib/categories";
+import { allCategories, categoryAccount } from "@/lib/categories";
 import { money, paisa, type Entity, type Journal, type JournalLine } from "@/lib/types";
 
 type View = "P&L" | "Balance Sheet" | "Trial Balance" | "Ledger" | "Journal";
@@ -14,7 +14,7 @@ export default function AccountingTab({ data, postings, f, label, reload }: { da
   const pl = useMemo(() => profitAndLoss(postings, f), [postings, f]);
   const bs = useMemo(() => balanceSheet(postings, f), [postings, f]);
   const tb = useMemo(() => trialBalance(postings, f), [postings, f]);
-  const allAccounts = useMemo(() => [...new Set([...postings.flatMap((p) => p.lines.map((l) => l.account)), ...CATEGORY_DEFS.map((c) => categoryAccount(c.name))])].sort(), [postings]);
+  const allAccounts = useMemo(() => [...new Set([...postings.flatMap((p) => p.lines.map((l) => l.account)), ...allCategories().map((c) => categoryAccount(c.name))])].sort(), [postings]);
   const [account, setAccount] = useState("");
   const acct = account || tb.find((a) => a.account.startsWith("asset:Bank"))?.account || tb[0]?.account || "";
 

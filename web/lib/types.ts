@@ -87,6 +87,8 @@ export type Settings = {
   closed_months?: string[];
   /** Learned categorisation: first meaningful word of a description -> category. */
   learned?: Record<string, string>;
+  /** Owner-defined income/expense categories. */
+  custom_categories?: { name: string; group: "Income" | "Expense" }[];
 };
 
 export const money = (n: number) =>

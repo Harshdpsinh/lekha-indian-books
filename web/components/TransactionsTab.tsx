@@ -2,12 +2,13 @@
 import { useMemo, useState } from "react";
 import type { LedgerData } from "@/lib/api";
 import * as api from "@/lib/api";
-import { CATEGORY_DEFS, learnKey, isTransfer } from "@/lib/categories";
+import { allCategories, isTransfer } from "@/lib/categories";
+import { applyCategory } from "@/lib/review";
+import { CategoryPicker } from "./ReviewQueue";
 import { candidateInvoices } from "@/lib/matching";
 import { money, type Entity, type Transaction } from "@/lib/types";
 
 const PAGE = 100;
-const groups = ["Income", "Expense", "Balance sheet", "Transfer", "Review"] as const;
 
 export default function TransactionsTab({ data, txns, reload }: { data: LedgerData; txns: Transaction[]; reload: () => Promise<LedgerData | null> }) {
   const [q, setQ] = useState("");
@@ -38,15 +39,11 @@ export default function TransactionsTab({ data, txns, reload }: { data: LedgerDa
     if (closed.has(t.txn_date.slice(0, 7))) return alert("This month is closed.");
     setBusy(true);
     try {
-      await api.update("transactions", [t.id], { category, reviewed: true });
-      // Learn: apply to other uncategorised entries with the same key and remember for future uploads.
-      const key = learnKey(t.description);
-      if (key) {
-        const similar = data.transactions.filter((x) => x.id !== t.id && x.category === "Uncategorised" && x.direction === t.direction && learnKey(x.description) === key && !closed.has(x.txn_date.slice(0, 7)));
-        if (similar.length) await api.update("transactions", similar.map((x) => x.id), { category });
-        await api.upsert("settings", [{ ...data.settings, learned: { ...(data.settings.learned || {}), [key]: category } }]);
-      }
+      // Also sets other uncategorised entries from the same payee and remembers the rule.
+      await applyCategory(data, [t.id], category, t.category === "Uncategorised");
       await reload();
+    } catch (e) {
+      alert((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -73,7 +70,7 @@ export default function TransactionsTab({ data, txns, reload }: { data: LedgerDa
         </select>
         <select value={cat} onChange={(e) => (setCat(e.target.value), setPage(0))}>
           <option value="all">All categories</option>
-          {CATEGORY_DEFS.map((c) => (
+          {allCategories().map((c) => (
             <option key={c.name}>{c.name}</option>
           ))}
         </select>
@@ -119,15 +116,7 @@ export default function TransactionsTab({ data, txns, reload }: { data: LedgerDa
                   <td className="small">{t.account_label}</td>
                   <td className={"num " + (t.direction === "credit" ? "in" : "out")}>{(t.direction === "credit" ? "+" : "−") + money(t.amount_paise)}</td>
                   <td>
-                    <select value={t.category} disabled={busy || locked} onChange={(e) => void setCategory(t, e.target.value)}>
-                      {groups.map((g) => (
-                        <optgroup key={g} label={g}>
-                          {CATEGORY_DEFS.filter((c) => c.group === g).map((c) => (
-                            <option key={c.name}>{c.name}</option>
-                          ))}
-                        </optgroup>
-                      ))}
-                    </select>
+                    <CategoryPicker value={t.category} direction={t.direction} data={data} reload={reload} disabled={busy || locked} onChange={(c) => void setCategory(t, c)} />
                   </td>
                   <td>
                     <select value={t.entity} disabled={busy || locked} onChange={(e) => void patch([t.id], { entity: e.target.value as Entity })}>

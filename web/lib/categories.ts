@@ -1,6 +1,8 @@
 // Category → ledger account mapping. Every category posts to exactly one account.
 export type AccountType = "asset" | "liability" | "equity" | "income" | "expense";
-type Cat = { name: string; type: AccountType; account?: string; group: "Income" | "Expense" | "Transfer" | "Balance sheet" | "Review" };
+export type CatGroup = "Income" | "Expense" | "Transfer" | "Balance sheet" | "Review";
+export type Cat = { name: string; type: AccountType; account?: string; group: CatGroup; custom?: boolean };
+export type CustomCategory = { name: string; group: "Income" | "Expense" };
 
 export const CATEGORY_DEFS: Cat[] = [
   { name: "Sales", type: "income", group: "Income" },
@@ -45,7 +47,24 @@ export const CATEGORY_DEFS: Cat[] = [
 ];
 
 export const CATEGORIES = CATEGORY_DEFS.map((c) => c.name);
-const byName = new Map(CATEGORY_DEFS.map((c) => [c.name.toLowerCase(), c]));
+export const GROUPS: CatGroup[] = ["Income", "Expense", "Balance sheet", "Transfer", "Review"];
+
+// Built-in categories plus the owner's own (Settings → Categories).
+let custom: Cat[] = [];
+let byName = new Map(CATEGORY_DEFS.map((c) => [c.name.toLowerCase(), c]));
+
+export function setCustomCategories(list: CustomCategory[] | undefined) {
+  custom = (list || [])
+    .filter((c) => c && c.name && !CATEGORY_DEFS.some((d) => d.name.toLowerCase() === c.name.trim().toLowerCase()))
+    .map((c) => ({ name: c.name.trim(), type: c.group === "Income" ? "income" : "expense", group: c.group, custom: true }) as Cat);
+  byName = new Map([...CATEGORY_DEFS, ...custom].map((c) => [c.name.toLowerCase(), c]));
+}
+
+/** Every category the owner can pick, built-in first then custom, in display order. */
+export function allCategories(): Cat[] {
+  const order = (c: Cat) => GROUPS.indexOf(c.group);
+  return [...CATEGORY_DEFS, ...custom].sort((a, b) => order(a) - order(b) || Number(!!a.custom) - Number(!!b.custom));
+}
 
 // Older data used a few other names; map them so nothing is lost.
 const ALIASES: Record<string, string> = {

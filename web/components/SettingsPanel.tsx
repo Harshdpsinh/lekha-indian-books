@@ -4,6 +4,8 @@ import type { LedgerData } from "@/lib/api";
 import * as api from "@/lib/api";
 import { GSTIN_RE } from "@/lib/auto-invoice";
 import { monthLabel } from "@/lib/types";
+import { GROUPS, allCategories, categoryAccount } from "@/lib/categories";
+import { accountName } from "@/lib/accounting";
 
 export default function SettingsPanel({ data, reload, onClose }: { data: LedgerData; reload: () => Promise<LedgerData | null>; onClose: () => void }) {
   const [s, setS] = useState(data.settings);
@@ -18,13 +20,18 @@ export default function SettingsPanel({ data, reload, onClose }: { data: LedgerD
       .catch(() => setVault({ enabled: false }));
   }, []);
 
-  async function save(next = s) {
-    const g = next.gstin.trim().toUpperCase();
-    if (g && !new RegExp(`^${GSTIN_RE.source}$`).test(g)) return setMsg("That GSTIN does not look valid (15 characters, e.g. 24ABCDE1234F1Z5).");
+  /** Saves only the given fields; the server merges them into the stored settings. */
+  async function save(patch: Partial<typeof s>) {
+    if (patch.gstin !== undefined) {
+      const g = patch.gstin.trim().toUpperCase();
+      if (g && !new RegExp(`^${GSTIN_RE.source}$`).test(g)) return setMsg("That GSTIN does not look valid (15 characters, e.g. 24ABCDE1234F1Z5).");
+      patch = { ...patch, gstin: g };
+    }
     setBusy(true);
     try {
-      await api.upsert("settings", [{ ...next, gstin: g }]);
-      await reload();
+      await api.upsert("settings", [{ id: s.id, ...patch }]);
+      const fresh = await reload();
+      if (fresh) setS({ ...fresh.settings, business_name: patch.business_name ?? s.business_name, gstin: patch.gstin ?? s.gstin });
       setMsg("Saved.");
     } catch (e) {
       setMsg((e as Error).message);
@@ -54,7 +61,7 @@ export default function SettingsPanel({ data, reload, onClose }: { data: LedgerD
             <input value={s.gstin} onChange={(e) => setS({ ...s, gstin: e.target.value })} placeholder="24ABCDE1234F1Z5" />
           </label>
         </div>
-        <button className="btn" disabled={busy} onClick={() => void save()}>
+        <button className="btn" disabled={busy} onClick={() => void save({ business_name: s.business_name, gstin: s.gstin })}>
           Save
         </button>
 
@@ -66,9 +73,7 @@ export default function SettingsPanel({ data, reload, onClose }: { data: LedgerD
             className="btn ghost"
             disabled={busy || !closeMonth || closed.includes(closeMonth)}
             onClick={() => {
-              const next = { ...s, closed_months: [...closed, closeMonth].sort() };
-              setS(next);
-              void save(next);
+              void save({ closed_months: [...closed, closeMonth].sort() });
             }}
           >
             Close month
@@ -82,9 +87,7 @@ export default function SettingsPanel({ data, reload, onClose }: { data: LedgerD
                 className="link"
                 onClick={() => {
                   if (!confirm(`Reopen ${monthLabel(m)}?`)) return;
-                  const next = { ...s, closed_months: closed.filter((x) => x !== m) };
-                  setS(next);
-                  void save(next);
+                  void save({ closed_months: closed.filter((x) => x !== m) });
                 }}
               >
                 reopen
@@ -113,6 +116,37 @@ export default function SettingsPanel({ data, reload, onClose }: { data: LedgerD
           </div>
         )}
 
+        <h4>Categories</h4>
+        <p className="small muted">Every category posts to one account in your books. ★ = your own. Add new ones from any category dropdown (“＋ New category…”).</p>
+        {GROUPS.map((g) => (
+          <div key={g}>
+            <b className="small">{g === "Review" ? "Not decided" : g}</b>
+            <div className="cat-list">
+              {allCategories()
+                .filter((c) => c.group === g)
+                .map((c) => {
+                  const used = data.transactions.filter((t) => t.category === c.name).length;
+                  return (
+                    <div key={c.name}>
+                      {c.name}
+                      {c.custom ? " ★" : ""} <span className="muted small">→ {accountName(categoryAccount(c.name))}{used ? ` · ${used}` : ""}</span>
+                      {c.custom && !used ? (
+                        <button
+                          className="link small"
+                          onClick={() => {
+                            void save({ custom_categories: (data.settings.custom_categories || []).filter((x) => x.name !== c.name) });
+                          }}
+                        >
+                          {" "}remove
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+        ))}
+
         <h4>Learned categories</h4>
         <p className="small muted">{Object.keys(s.learned || {}).length} rules learned from your changes.</p>
         {Object.keys(s.learned || {}).length > 0 && (
@@ -120,9 +154,7 @@ export default function SettingsPanel({ data, reload, onClose }: { data: LedgerD
             className="btn ghost"
             onClick={() => {
               if (!confirm("Forget learned category rules?")) return;
-              const next = { ...s, learned: {} };
-              setS(next);
-              void save(next);
+              void save({ learned: {} });
             }}
           >
             Reset learned rules

@@ -1,4 +1,5 @@
 // Browser client for the private ledger API. No data is kept in localStorage.
+import { setCustomCategories } from "./categories";
 import type { Doc, Invoice, Journal, Settings, Transaction } from "./types";
 
 export type LedgerData = {
@@ -36,6 +37,7 @@ export async function session() {
 export async function loadAll(): Promise<LedgerData> {
   const d = await call<Record<string, any[]>>({ action: "load" });
   const settings = (d.settings || []).find((s) => s.id === SETTINGS_ID) || {};
+  setCustomCategories(settings.custom_categories);
   return {
     transactions: d.transactions || [],
     invoices: d.invoices || [],

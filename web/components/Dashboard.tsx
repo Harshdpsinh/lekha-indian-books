@@ -6,6 +6,7 @@ import { caPackExcel, monthZip, summaryPdf, transactionsCsv } from "@/lib/export
 import { fyOf, fyRange, money0, monthLabel, type Entity } from "@/lib/types";
 import { MonthBars, RankBars } from "./Charts";
 import TransactionsTab from "./TransactionsTab";
+import ReviewQueue from "./ReviewQueue";
 import InvoicesTab from "./InvoicesTab";
 import AccountingTab from "./AccountingTab";
 
@@ -145,7 +146,10 @@ export default function Dashboard({ data, reload }: { data: LedgerData; reload: 
           label="To review"
           count={toReview}
           sub={suspense && suspense.balance ? `${money0(Math.abs(suspense.balance))} in suspense` : "uncategorised entries"}
-          onClick={() => setTab("Transactions")}
+          onClick={() => {
+            setTab("Overview");
+            setTimeout(() => document.querySelector(".review")?.scrollIntoView({ behavior: "smooth" }), 50);
+          }}
         />
       </div>
 
@@ -158,6 +162,7 @@ export default function Dashboard({ data, reload }: { data: LedgerData; reload: 
         ))}
       </nav>
 
+      {tab === "Overview" && <ReviewQueue data={data} reload={reload} />}
       {tab === "Overview" && (
         <div className="grid2">
           <div className="card span2">

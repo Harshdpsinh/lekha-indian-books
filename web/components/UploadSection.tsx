@@ -5,6 +5,7 @@ import * as api from "@/lib/api";
 import { autoLink, ingestFile, type UploadOptions, type UploadResult } from "@/lib/ingest";
 import { money, monthLabel } from "@/lib/types";
 import { statementCheck } from "@/lib/accounting";
+import ReviewQueue from "./ReviewQueue";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -208,6 +209,8 @@ export default function UploadSection({ data, reload }: { data: LedgerData; relo
           </ul>
         )}
       </div>
+
+      {results.length > 0 && !busy && <ReviewQueue data={data} reload={reload} title="Choose categories for entries Lekha could not place" />}
 
       <div className="card">
         <h3>Documents filed under {monthLabel(month)}</h3>
