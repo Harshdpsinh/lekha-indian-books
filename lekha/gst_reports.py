@@ -52,7 +52,7 @@ def draft_gst_workpapers(book_id,month,path=None):
     sales=[x for x in rows if x["role"]=="sale"]
     purchases=[x for x in rows if x["role"]=="purchase"]
     two_b=[x for x in rows if x["role"]=="gstr2b"]
-    matches=reconcile_gstr2b(book_id,path=path)
+    matches=reconcile_gstr2b(book_id,path=path,start=start,end=end)
     matched_ids={r["purchase_id"] for r in matches if r["status"]=="matched"}
     reviewed_itc=[r for r in purchases if r["invoice_id"] in matched_ids and r["eligible_itc"]=="eligible"]
     provisional_itc=[r for r in purchases if r["eligible_itc"]=="eligible" and r["invoice_id"] not in matched_ids]

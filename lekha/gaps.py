@@ -3,9 +3,11 @@ from __future__ import annotations
 def find_gaps(rows: list[dict]) -> list[dict]:
     gaps = []
     for r in rows:
-        if r.get("register") == "purchase" and not r.get("gstin") and (r.get("amount") or 0) >= 2000:
+        value = r.get("total") if r.get("total") is not None else r.get("amount")
+        value = value or 0
+        if r.get("register") == "purchase" and not r.get("gstin") and value >= 2000:
             gaps.append({
-                "severity": "high" if r.get("amount", 0) >= 10000 else "medium",
+                "severity": "high" if value >= 10000 else "medium",
                 "title": f"GSTIN missing — {r.get('description')}",
                 "field": "gstin",
             })

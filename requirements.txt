@@ -1,8 +1,8 @@
-pandas>=2.2
-openpyxl>=3.1
+pandas>=2.2,<4
+openpyxl>=3.1,<4
 pdfminer.six>=20240706
-pypdf>=5.0
-python-dotenv>=1.0
-cryptography>=43.0
-streamlit>=1.38
-rapidfuzz>=3.9
+pypdf>=5.0,<7
+python-dotenv>=1.0,<2
+cryptography>=43.0,<51
+streamlit>=1.38,<2
+rapidfuzz>=3.9,<4

@@ -23,16 +23,30 @@ def connect() -> sqlite3.Connection:
     con.executescript(DDL)
     return con
 
-def fingerprint(r: dict) -> str:
-    desc = (r.get("description") or "")[:48].lower()
+def fingerprint(r: dict, occurrence: int = 0) -> str:
+    """Row identity. `occurrence` numbers identical rows inside one file (0, 1, 2...)
+    so two genuine same-day ₹250 payments are both kept, while re-uploading the
+    same statement still skips every row."""
+    desc = " ".join((r.get("description") or "").lower().split())[:120]
     amt = float(r.get("amount") or 0)
-    return f"{r.get('date')}|{r.get('direction')}|{amt:.2f}|{desc}"
+    extra = "|".join(str(r.get(k) or "") for k in ("source", "invoice_no", "gstin"))
+    base = f"{r.get('date')}|{r.get('direction')}|{amt:.2f}|{desc}|{extra}"
+    return base if not occurrence else f"{base}#{occurrence}"
+
+def fingerprints(rows: list[dict]) -> list[str]:
+    seen: dict[str, int] = {}
+    out = []
+    for r in rows:
+        base = fingerprint(r)
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        out.append(fingerprint(r, n))
+    return out
 
 def upsert_rows(rows: list[dict]) -> tuple[int, int]:
     con = connect()
     added = skipped = 0
-    for r in rows:
-        fp = fingerprint(r)
+    for r, fp in zip(rows, fingerprints(rows)):
         try:
             con.execute(
                 "INSERT INTO txns VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -47,27 +61,29 @@ def upsert_rows(rows: list[dict]) -> tuple[int, int]:
     con.close()
     return added, skipped
 
+def fy_bounds(fy: str) -> tuple[str, str]:
+    """'2026-27' -> ('2026-04-01', '2027-03-31')."""
+    start = int(fy[:4])
+    return f"{start}-04-01", f"{start + 1}-03-31"
+
 def load_rows(fy: str = "all", month: str = "all", start: str = "", end: str = "") -> list[dict]:
+    """Filter in SQL. Rows without a date are kept (shown first) so nothing silently disappears."""
+    where, params = [], []
+    if fy != "all":
+        a, b = fy_bounds(fy)
+        where.append("(date IS NULL OR date='' OR (date>=? AND date<=?))"); params += [a, b]
+    if month and month != "all":
+        where.append("(date IS NULL OR date='' OR date LIKE ?)"); params.append(month + "%")
+    if start:
+        where.append("(date IS NULL OR date='' OR date>=?)"); params.append(start)
+    if end:
+        where.append("(date IS NULL OR date='' OR date<=?)"); params.append(end)
+    sql = "SELECT * FROM txns" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY date"
     con = connect()
-    rows = [dict(r) for r in con.execute("SELECT * FROM txns ORDER BY date")]
-    con.close()
-    out = []
-    for r in rows:
-        d = r.get("date") or ""
-        if start and d < start:
-            continue
-        if end and d > end:
-            continue
-        if month != "all" and not d.startswith(month):
-            continue
-        if fy != "all":
-            y = int(d[:4]) if d else 0
-            m = int(d[5:7]) if len(d) >= 7 else 0
-            this = f"{y}-{str(y+1)[2:]}" if m >= 4 else f"{y-1}-{str(y)[2:]}"
-            if this != fy:
-                continue
-        out.append(r)
-    return out
+    try:
+        return [dict(r) for r in con.execute(sql, params)]
+    finally:
+        con.close()
 
 def load_rules() -> list[dict]:
     con = connect()

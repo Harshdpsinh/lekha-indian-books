@@ -1,10 +1,9 @@
 import Papa from "papaparse";
-import ExcelJS from "exceljs";
 import { paisa } from "./types";
 
 export type ImportRow = {
   txn_date: string; description: string; amount_paise: number;
-  direction: "credit"|"debit"; reference: string|null;
+  direction: "credit"|"debit"; reference: string|null; balance_paise?: number|null;
 };
 
 function normalizeDate(value: unknown): string {
@@ -40,11 +39,13 @@ function mapStatementRows(rows:Record<string,unknown>[]): {rows:ImportRow[],issu
       const ref=pick(r,["reference","referenceno","refno","transactionid","utr","chequeno"]);
       const type=String(pick(r,["type","direction","drcr","transactiontype"])??"").toLowerCase();
       const cr=paisa(credit),dr=paisa(debit);
-      const signed=Number(String(amount??"0").replace(/[,₹\s]/g,""));
-      const direction: "credit"|"debit" = cr>0?"credit":dr>0?"debit": type.includes("cr")||type.includes("credit")?"credit": type.includes("dr")||type.includes("debit")?"debit":signed<0?"debit":"debit";
-      const value=cr||dr||Math.abs(paisa(amount));
+      const signed=paisa(amount);
+      const typeCredit=/\b(cr|credit|deposit|received)\b/.test(type),typeDebit=/\b(dr|debit|withdrawal|paid)\b/.test(type);
+      const direction: "credit"|"debit" = cr>0?"credit":dr>0?"debit": typeCredit?"credit": typeDebit?"debit": signed<0?"debit":"credit";
+      const value=(cr>0?cr:0)||(dr>0?dr:0)||(Number.isFinite(signed)?Math.abs(signed):0);
+      const bal=paisa(pick(r,["balance","closingbalance","runningbalance","availablebalance"]));
       if (!date || !desc || value<=0) { issues.push("Row "+(i+2)+": missing date, description or amount"); continue; }
-      result.push({txn_date:normalizeDate(date),description:String(desc).trim(),amount_paise:value,direction,reference:ref?String(ref).trim():null});
+      result.push({txn_date:normalizeDate(date),description:String(desc).trim(),amount_paise:value,direction,reference:ref?String(ref).trim():null,balance_paise:Number.isFinite(bal)&&pick(r,["balance","closingbalance","runningbalance","availablebalance"])!=null?bal:null});
     } catch(e){issues.push("Row "+(i+2)+": "+(e instanceof Error?e.message:"Invalid data"));}
   }
   return {rows:result,issues};
@@ -57,6 +58,7 @@ export async function parseStatement(file:File): Promise<{rows:ImportRow[],issue
     return mapStatementRows(parsed.data);
   }
   if (lower.endsWith(".xlsx")) {
+    const {default:ExcelJS}=await import("exceljs");
     const book=new ExcelJS.Workbook();
     await book.xlsx.load(new Uint8Array(await file.arrayBuffer()) as never);
     const sheet=book.worksheets[0]; if (!sheet) throw new Error("No worksheet found");
@@ -76,10 +78,21 @@ export async function parseStatement(file:File): Promise<{rows:ImportRow[],issue
   }
   throw new Error("Automatic parsing currently supports CSV and XLSX. PDF is uploaded securely and marked for review.");
 }
-export async function fingerprint(row:ImportRow,account:string):Promise<string> {
-  const raw=[account.trim().toLowerCase(),row.txn_date,row.description.toLowerCase().replace(/\s+/g," ").trim(),row.amount_paise,row.direction,row.reference?.toLowerCase().trim()??""].join("|");
+/**
+ * Stable id for a statement row. `occurrence` numbers identical rows within one
+ * statement (0, 1, 2…) so two genuine same-day ₹250 payments are both kept, while
+ * uploading the same or an overlapping statement again does not duplicate them.
+ */
+export async function fingerprint(row:ImportRow,account:string,occurrence=0):Promise<string> {
+  const raw=[account.trim().toLowerCase(),row.txn_date,row.description.toLowerCase().replace(/\s+/g," ").trim(),row.amount_paise,row.direction,row.reference?.toLowerCase().trim()??"",occurrence?"#"+occurrence:""].join("|");
   const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(raw));
   return Array.from(new Uint8Array(bytes)).map(x=>x.toString(16).padStart(2,"0")).join("");
 }
-// Caution: without unique bank reference, exact same-day transactions may collide.
-// Such cases require account-specific statement IDs or manual review before production.
+export async function fingerprintAll(rows:ImportRow[],account:string):Promise<string[]> {
+  const seen=new Map<string,number>();
+  return Promise.all(rows.map(row=>{
+    const key=[row.txn_date,row.description,row.amount_paise,row.direction,row.reference??""].join("|");
+    const n=seen.get(key)??0;seen.set(key,n+1);
+    return fingerprint(row,account,n);
+  }));
+}
