@@ -172,7 +172,18 @@ export async function ingestFile(file: File, opt: UploadOptions, data: LedgerDat
         await api.upsert<Doc>("documents", [doc]);
         return { file: name, ok: false, status: "Stored, invoice details not recognised", details: [...details, ...doc.issues] };
       }
-      const { issues, ...inv } = parsed;
+      const { issues, needs_review, ...inv } = parsed;
+      if (needs_review) {
+        // Do not save figures that do not add up; the user enters or corrects them.
+        doc.status = "needs-review";
+        doc.issues = [
+          ...issues,
+          `Read as: ${inv.invoice_no} · ${inv.party} · taxable ₹${(inv.taxable_paise / 100).toLocaleString("en-IN")} · GST ₹${((inv.cgst_paise + inv.sgst_paise + inv.igst_paise) / 100).toLocaleString("en-IN")} · total ₹${(inv.total_paise / 100).toLocaleString("en-IN")}. Not saved — add it in Dashboard → Invoices.`,
+        ];
+        doc.error = doc.issues[0];
+        await api.upsert<Doc>("documents", [doc]);
+        return { file: name, ok: false, status: "Stored, invoice needs review (not saved)", details: [...details, ...doc.issues] };
+      }
       const record: Partial<Invoice> = {
         ...inv,
         kind: opt.invoiceKind === "auto" ? inv.kind : opt.invoiceKind,

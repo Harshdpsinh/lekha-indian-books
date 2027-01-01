@@ -15,6 +15,8 @@ export type ParsedInvoice = {
   total_paise: number;
   commission: boolean;
   issues: string[];
+  /** True when the figures cannot be trusted; the caller must not save it as an invoice. */
+  needs_review: boolean;
 };
 
 export type Owner = { business_name?: string; gstin?: string };
@@ -56,6 +58,34 @@ function moneyOn(line: string): number[] {
   return out;
 }
 
+/**
+ * GST table rows printed as "<sr> <SAC 99xxxx> <taxable> <CGST rate> <CGST amt>
+ * <SGST rate> <SGST amt> <IGST rate> <IGST amt>" under a "CGST SGST IGST" header,
+ * with the amounts several lines below the labels (CAMS layout). A row is used
+ * only if every amount equals taxable × rate, so a different layout is ignored.
+ */
+export function taxTable(lines: string[]): { taxable: number; cgst: number; sgst: number; igst: number } | null {
+  if (!lines.some((l) => /\bcgst\b.*\bsgst\b.*\bigst\b/i.test(l))) return null;
+  let found: { taxable: number; cgst: number; sgst: number; igst: number } | null = null;
+  for (const l of lines) {
+    const m = l.match(/^\d{1,3}\s+99\d{4}\s+(.+)$/);
+    if (!m) continue;
+    const toks = m[1].split(/\s+/);
+    if (toks.length < 7 || !toks.slice(0, 7).every((t) => /^\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})?$|^\d+(?:\.\d{1,2})?$/.test(t))) continue;
+    const [taxable, cr, ca, sr, sa, ir, ia] = toks.slice(0, 7).map((t) => paisa(t));
+    const pairOk = (rate: number, amt: number) => rate >= 0 && rate <= 2800 && Math.abs((taxable * rate) / 10000 - amt) <= 100;
+    if (!(taxable > 0) || !pairOk(cr, ca) || !pairOk(sr, sa) || !pairOk(ir, ia)) continue;
+    found = found ?? { taxable: 0, cgst: 0, sgst: 0, igst: 0 };
+    found.taxable += taxable;
+    found.cgst += ca;
+    found.sgst += sa;
+    found.igst += ia;
+  }
+  return found;
+}
+
+const COMPANY_WORD = /\b(limited|ltd|llp|private|pvt|company|amc|trust|fund|management|corporation)\b/i;
+
 export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice | null {
   const lines = text
     .split(/\n/)
@@ -71,9 +101,13 @@ export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice |
       for (let i = lines.length - 1; i >= 0; i--) {
         const l = lines[i];
         if (!re.test(l) || (exclude && exclude.test(l))) continue;
+        // "CGST Rules, 2017" / "IGST Act" are legal references, not amounts.
+        if (/\b(rules?|act|notification|section)\b/i.test(l)) continue;
         const after = l.slice(l.search(re));
         const nums = moneyOn(after.replace(re, " ")).filter((v) => v >= 0);
         if (nums.length) return nums[nums.length - 1];
+        // A column header such as "CGST SGST IGST": the next line is not its value.
+        if ((l.match(/\b(?:cgst|sgst|utgst|igst)\b/gi) || []).length > 1) continue;
         const next = moneyOn(lines[i + 1] || "");
         if (next.length) return next[next.length - 1];
       }
@@ -88,7 +122,7 @@ export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice |
     return "";
   };
 
-  let invoiceNo = field(/(?:invoice|inv|bill)\s*(?:no|number|#|num)\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\/\-_.]{0,30})?/i);
+  let invoiceNo = field(/(?:invoice|inv|bill)\s*(?:serial\s*)?(?:no|number|#|num)\.?\s*[:\-]?\s*([A-Z0-9][A-Z0-9\/\-_.]{0,30})?/i);
   invoiceNo = invoiceNo.split(/\s/)[0].replace(/[.,:]$/, "");
   if (/^(date|dated)$/i.test(invoiceNo)) invoiceNo = "";
   let dateText = field(new RegExp(String.raw`(?:invoice|inv|bill)?\s*date[d]?\s*[:\-]?\s*` + DATE_TOKEN.source, "i"));
@@ -128,27 +162,44 @@ export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice |
     party = i >= 0 ? lines[i + 1] || "" : "";
   }
   party = party.replace(GSTIN_RE, "").replace(/gstin.*$/i, "").replace(/[:,\-]+$/, "").trim().slice(0, 80);
+  // Unlabelled recipient (CAMS): the company name printed just before its GSTIN.
+  if (!party && kind === "sale" && otherGstin) {
+    const i = lines.findIndex((l) => l.toUpperCase().includes(otherGstin));
+    const before = i >= 0 ? lines[i].slice(0, lines[i].toUpperCase().indexOf(otherGstin)).replace(/gstin.*$/i, "").replace(/[:,\-\s]+$/, "").trim() : "";
+    const candidate = before || (i > 0 ? lines[i - 1] : "");
+    if (COMPANY_WORD.test(candidate) && !(ownNameRe && ownNameRe.test(candidate)) && !/invoice|gstin/i.test(candidate)) party = candidate.slice(0, 80);
+  }
   const payer = field(/^(?:amc|payer|counterparty)\s*[:\-]\s*(.+)$/i);
   if (payer) party = payer;
-  if (!party) {
+  const partyMissing = !party;
+  if (partyMissing) {
     party = otherGstin || "Unknown party";
     issues.push("Party name not found.");
   }
 
-  const cgst = amount([/\bcgst\b(?:\s*amount)?/i, /central tax/i], /rate\s*$/i) ?? 0;
-  const sgst = amount([/\b(?:sgst|utgst)\b(?:\s*amount)?/i, /state tax|ut tax/i]) ?? 0;
-  const igst = amount([/\bigst\b(?:\s*amount)?/i, /integrated tax/i]) ?? 0;
+  let cgst = amount([/\bcgst\b(?:\s*amount)?/i, /central tax/i], /rate\s*$/i) ?? 0;
+  let sgst = amount([/\b(?:sgst|utgst)\b(?:\s*amount)?/i, /state tax|ut tax/i]) ?? 0;
+  let igst = amount([/\bigst\b(?:\s*amount)?/i, /integrated tax/i]) ?? 0;
   let total = amount([/grand\s*total/i, /invoice\s*(?:total|value|amount)/i, /total\s*invoice\s*value/i, /(?:net|total)\s*amount\s*payable/i, /amount\s*payable/i, /total\s*amount/i, /^total\b/i]);
   let taxable = amount([/taxable\s*(?:value|amount)/i, /(?:sub\s*total|subtotal)/i, /amount\s*before\s*tax/i, /assessable\s*value/i, /\bnet\s*amount\b/i]);
+  const table = taxTable(lines);
+  if (table) {
+    [cgst, sgst, igst] = [table.cgst, table.sgst, table.igst];
+    taxable = table.taxable;
+  }
   const tax = cgst + sgst + igst;
   if (taxable === null && total !== null) taxable = total - tax;
   if (total === null && taxable !== null) total = taxable + tax;
-  if (taxable === null || total === null || total <= 0) return invoiceNo || date ? { kind, invoice_no: invoiceNo || "UNKNOWN", invoice_date: date || new Date().toISOString().slice(0, 10), party, gstin: otherGstin, taxable_paise: 0, cgst_paise: 0, sgst_paise: 0, igst_paise: 0, total_paise: 0, commission: false, issues: [...issues, "Amounts not found — enter them manually."] } : null;
-  if (Math.abs(taxable + tax - total) > 100) issues.push(`Taxable + GST (${(taxable + tax) / 100}) does not equal total (${total / 100}).`);
+  if (taxable === null || total === null || total <= 0) return invoiceNo || date ? { kind, invoice_no: invoiceNo || "UNKNOWN", invoice_date: date || new Date().toISOString().slice(0, 10), party, gstin: otherGstin, taxable_paise: 0, cgst_paise: 0, sgst_paise: 0, igst_paise: 0, total_paise: 0, commission: false, issues: [...issues, "Amounts not found — enter them manually."], needs_review: true } : null;
+  const mismatch = Math.abs(taxable + tax - total) > 100;
+  if (mismatch) issues.push(`Taxable + GST (${(taxable + tax) / 100}) does not equal total (${total / 100}).`);
   if (!invoiceNo) issues.push("Invoice number not found.");
   if (!date) issues.push("Invoice date not found.");
   if (cgst !== sgst) issues.push("CGST and SGST differ — check the tax split.");
   if (!tax) issues.push("No GST found on this invoice.");
+  // GST is printed on the invoice but none was read: the total was probably taken as taxable.
+  const gstUnread = !tax && /\b(cgst|sgst|igst|utgst)\b/i.test(all);
+  const needs_review = mismatch || gstUnread || !invoiceNo || partyMissing || taxable <= 0;
 
   return {
     kind,
@@ -163,5 +214,6 @@ export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice |
     total_paise: total,
     commission: kind === "sale" && /\b(brokerage|commission)\b/i.test(all),
     issues,
+    needs_review,
   };
 }

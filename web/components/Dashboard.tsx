@@ -133,6 +133,7 @@ export default function Dashboard({ data, reload }: { data: LedgerData; reload: 
       </div>
 
       {empty && <p className="notice">No data yet. Go to <b>Upload</b>, pick a month and drop your statements and invoices.</p>}
+      {!empty && !txns.length && <p className="notice">No bank or card transactions in this period, so the CSV export is off. The CA pack still includes the invoices.</p>}
 
       <div className="kpis">
         <Kpi label="Income" value={pl.totalIncome} tone="in" />

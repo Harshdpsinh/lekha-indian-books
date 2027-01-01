@@ -84,7 +84,9 @@ export async function caPackExcel(label: string, data: LedgerData, postings: Pos
     .forEach((p) => p.lines.forEach((l, i) => s7.addRow([i ? "" : p.date, i ? "" : p.memo, l.account.replace(/^\w+:/, ""), l.debit_paise ? r(l.debit_paise) : "", l.credit_paise ? r(l.credit_paise) : ""])));
 
   const s8 = wb.addWorksheet("Bank Books");
-  for (const a of tb.filter((x) => x.account.startsWith("asset:Bank · ") || x.account.startsWith("liability:Credit card · "))) {
+  const bankAccounts = tb.filter((x) => x.account.startsWith("asset:Bank · ") || x.account.startsWith("liability:Credit card · "));
+  if (!bankAccounts.length) s8.addRow(["No bank or card transactions for this period"]).font = { italic: true };
+  for (const a of bankAccounts) {
     const l = accountLedger(postings, a.account, f);
     s8.addRow([a.name]).font = { bold: true };
     s8.addRow(["Opening", "", "", "", r(l.opening)]);
@@ -94,7 +96,8 @@ export async function caPackExcel(label: string, data: LedgerData, postings: Pos
   }
 
   for (const sh of wb.worksheets) {
-    sh.columns.forEach((c, i) => (c.width = i === 0 ? 34 : i === 3 && sh.name === "Transactions" ? 50 : 18));
+    // ExcelJS leaves columns null on a sheet with no cells.
+    (sh.columns ?? []).forEach((c, i) => (c.width = i === 0 ? 34 : i === 3 && sh.name === "Transactions" ? 50 : 18));
     sh.eachRow((row) => row.eachCell((cell) => typeof cell.value === "number" && (cell.numFmt = "#,##,##0.00")));
   }
   const buf = await wb.xlsx.writeBuffer();

@@ -7,7 +7,7 @@
 // Vercel Deployment Protection (Vercel Authentication). The host allow-list
 // below stops the API from answering on any other domain (preview URLs,
 // unprotected aliases).
-import { del, get, put } from "@vercel/blob";
+import { BlobPreconditionFailedError, del, get, put } from "@vercel/blob";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { NextRequest } from "next/server";
@@ -59,13 +59,29 @@ const LOCAL_ROOT = path.join(process.cwd(), ".data");
 const localTable = (table: string) => path.join(LOCAL_ROOT, "ledger", `${table}.json`);
 
 async function readBlobTable(table: string): Promise<{ rows: Row[]; etag?: string }> {
-  const r = await get(blobKey(table), { access: "private", useCache: false });
+  // Ask for the uncompressed body so the CDN keeps the strong ETag.
+  const r = await get(blobKey(table), { access: "private", useCache: false, headers: { "accept-encoding": "identity" } });
   if (!r) return { rows: [] };
   if (r.statusCode !== 200 || !r.stream) throw new Error("Storage read unavailable");
   const rows = JSON.parse(await new Response(r.stream).text());
   if (!Array.isArray(rows)) throw new Error("Invalid ledger data");
-  return { rows, etag: r.blob.etag };
+  return { rows, etag: strongEtag(r.blob.etag) };
 }
+
+/**
+ * get() can return a weak ETag (W/"...") when the Blob CDN compresses the
+ * response, and a conditional write rejects it (vercel/storage#1121). The
+ * quoted value is the same, so drop the W/ prefix. The write stays conditional.
+ */
+export function strongEtag(etag: string | undefined): string | undefined {
+  if (!etag) return undefined;
+  const e = etag.trim();
+  return e.startsWith("W/") ? e.slice(2) : e;
+}
+
+const MAX_WRITE_ATTEMPTS = 8;
+/** Exponential back-off with jitter: about 0.2, 0.4, 0.8 ... 3 s (about 10 s in all). */
+const backoffMs = (attempt: number) => Math.min(3000, 200 * 2 ** attempt) + Math.random() * 150;
 
 export async function readTable(table: Table): Promise<Row[]> {
   if (mode() === "blob") return (await readBlobTable(table)).rows;
@@ -97,8 +113,16 @@ export async function mutate<T = void>(table: Table, fn: (rows: Row[]) => { rows
         });
         return out.result;
       } catch (e) {
-        if (attempt >= 6) throw e;
-        await new Promise((r) => setTimeout(r, 80 * (attempt + 1) + Math.random() * 80));
+        const conflict = e instanceof BlobPreconditionFailedError;
+        console.warn("ledger write retry", {
+          table,
+          attempt: attempt + 1,
+          etag: etag ?? null,
+          conflict,
+          error: (e as Error)?.message,
+        });
+        if (attempt + 1 >= MAX_WRITE_ATTEMPTS) throw e;
+        await new Promise((r) => setTimeout(r, backoffMs(attempt)));
       }
     }
   }
