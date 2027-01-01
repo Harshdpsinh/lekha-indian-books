@@ -142,15 +142,27 @@ export async function ingestFile(file: File, opt: UploadOptions, data: LedgerDat
       if (parsed.opening_paise != null && parsed.closing_paise != null) {
         const net = rows.reduce((sum, r) => sum + (r.direction === "credit" ? r.amount_paise : -r.amount_paise), 0);
         const expected = kind === "credit_card" ? parsed.opening_paise - net : parsed.opening_paise + net;
-        if (expected !== parsed.closing_paise) issues.unshift(`Balance check failed: opening + movements = ₹${(expected / 100).toLocaleString("en-IN")} but statement closing is ₹${(parsed.closing_paise / 100).toLocaleString("en-IN")}. Some rows may be missing or misread.`);
-        else details.push("✓ Balance check passed (opening + movements = closing)");
-      }
+        // Card statements print the amount due rounded to the rupee.
+        const tolerance = kind === "credit_card" ? 100 : 0;
+        if (Math.abs(expected - parsed.closing_paise) > tolerance) {
+          // Figures that do not reconcile are never saved; the file stays for review.
+          doc.status = "needs-review";
+          doc.issues = [
+            `Balance check failed: opening + movements = ₹${(expected / 100).toLocaleString("en-IN")} but statement closing is ₹${(parsed.closing_paise / 100).toLocaleString("en-IN")}. Nothing was imported from this file.`,
+            ...issues,
+          ];
+          doc.error = doc.issues[0];
+          await api.upsert<Doc>("documents", [doc]);
+          return { file: name, ok: false, status: "Stored, not imported: balance check failed", details: [...details, ...doc.issues] };
+        }
+        details.push("✓ Balance check passed (opening + movements = closing)");
+      } else issues.push("Opening or closing balance not found, so the rows could not be checked against the statement.");
       const saved = await api.upsert<Transaction>("transactions", txns, true);
       doc.rows = saved.inserted;
       doc.opening_paise = parsed.opening_paise ?? null;
       doc.closing_paise = parsed.closing_paise ?? null;
       doc.issues = issues;
-      doc.status = issues.some((x) => /skipped|ambiguous|failed|unrecognized/i.test(x)) ? "needs-review" : "imported";
+      doc.status = issues.some((x) => /skipped|ambiguous|failed|unrecognized|did not match|could not be checked/i.test(x)) ? "needs-review" : "imported";
       doc.error = issues[0] || null;
       await api.upsert<Doc>("documents", [doc]);
       const uncategorised = txns.filter((t) => t.category === "Uncategorised").length;
@@ -193,6 +205,7 @@ export async function ingestFile(file: File, opt: UploadOptions, data: LedgerDat
         notes: issues.length ? issues.join(" ") : null,
       };
       const saved = await api.upsert<Invoice>("invoices", [record], true);
+      if (saved.skipped) issues.unshift(`Invoice ${inv.invoice_no} already exists for this party, so this copy was not saved.`);
       doc.status = issues.length ? "needs-review" : "imported";
       doc.issues = issues;
       doc.error = issues[0] || null;
@@ -202,7 +215,9 @@ export async function ingestFile(file: File, opt: UploadOptions, data: LedgerDat
       return {
         file: name,
         ok: true,
-        status: saved.skipped ? `${label} ${inv.invoice_no} already recorded` : `${label} ${inv.invoice_no} · ${inv.party} · ₹${(inv.total_paise / 100).toLocaleString("en-IN")}`,
+        status: saved.skipped
+          ? `${label} ${inv.invoice_no} is already recorded for this party — not saved again. Delete the old one in Dashboard → Invoices to replace it.`
+          : `${label} ${inv.invoice_no} · ${inv.party} · ₹${(inv.total_paise / 100).toLocaleString("en-IN")}`,
         details: [...details, ...issues],
       };
     }

@@ -59,18 +59,18 @@ function moneyOn(line: string): number[] {
 }
 
 /**
- * GST table rows printed as "<sr> <SAC 99xxxx> <taxable> <CGST rate> <CGST amt>
- * <SGST rate> <SGST amt> <IGST rate> <IGST amt>" under a "CGST SGST IGST" header,
- * with the amounts several lines below the labels (CAMS layout). A row is used
- * only if every amount equals taxable × rate, so a different layout is ignored.
+ * GST table rows printed as "<sr> [description] <SAC 99xx or 99xxxx> <taxable>
+ * <CGST rate> <CGST amt> <SGST rate> <SGST amt> <IGST rate> <IGST amt>" under a
+ * "CGST SGST IGST" header, with the amounts below the labels (CAMS and KFintech).
+ * A row is used only if every amount equals taxable × rate, so other layouts are ignored.
  */
 export function taxTable(lines: string[]): { taxable: number; cgst: number; sgst: number; igst: number } | null {
   if (!lines.some((l) => /\bcgst\b.*\bsgst\b.*\bigst\b/i.test(l))) return null;
   let found: { taxable: number; cgst: number; sgst: number; igst: number } | null = null;
   for (const l of lines) {
-    const m = l.match(/^\d{1,3}\s+99\d{4}\s+(.+)$/);
+    const m = l.match(/^\d{1,3}\s+(?:.*?\s)?99\d{2}(?:\d{2})?\s+(.+)$/);
     if (!m) continue;
-    const toks = m[1].split(/\s+/);
+    const toks = m[1].split(/\s+/).map((t) => t.replace(/%$/, ""));
     if (toks.length < 7 || !toks.slice(0, 7).every((t) => /^\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})?$|^\d+(?:\.\d{1,2})?$/.test(t))) continue;
     const [taxable, cr, ca, sr, sa, ir, ia] = toks.slice(0, 7).map((t) => paisa(t));
     const pairOk = (rate: number, amt: number) => rate >= 0 && rate <= 2800 && Math.abs((taxable * rate) / 10000 - amt) <= 100;
@@ -154,7 +154,19 @@ export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice |
 
   const otherGstin = gstins.find((g) => g !== ownGstin) || null;
   let party = "";
-  if (kind === "sale") party = field(/(?:bill(?:ed)?\s*to|buyer|customer|recipient|details of receiver)\s*[:\-]?\s*(.*)$/i);
+  if (kind === "sale") {
+    // "Details of Recipient (Billed to)" then "Name <party>" (KFintech). "ORIGINAL FOR RECIPIENT" is a copy label.
+    const copyLabel = /\b(original|duplicate|triplicate)\s+for\b/i;
+    const head = lines.findIndex((l) => /details of (recipient|receiver)|bill(ed)?\s*to\b/i.test(l) && !copyLabel.test(l));
+    const named = head >= 0 ? lines.slice(head + 1, head + 5).map((l) => l.match(/^name\s*[:\-]?\s*(.+)$/i)).find(Boolean) : null;
+    if (named) party = named[1];
+    else
+      for (let i = 0; i < lines.length && !party; i++) {
+        if (copyLabel.test(lines[i])) continue;
+        const m = lines[i].match(/(?:bill(?:ed)?\s*to|buyer|customer|recipient|details of receiver)\s*[:\-]?\s*(.*)$/i);
+        if (m) party = (m[1] || lines[i + 1] || "").trim();
+      }
+  }
   else party = field(/(?:supplier|seller|sold\s*by|issued\s*by|from|vendor)\s*(?:name)?\s*[:\-]\s*(.*)$/i);
   if (!party && kind === "purchase") party = lines.find((l) => /[A-Za-z]{3}/.test(l) && !/invoice|tax|original|duplicate|gstin|page/i.test(l)) || "";
   if (!party && kind === "sale") {
@@ -216,4 +228,13 @@ export function extractInvoice(text: string, owner: Owner = {}): ParsedInvoice |
     issues,
     needs_review,
   };
+}
+
+/** One invoice number per party: the same number with the same GSTIN (or party name) is a duplicate. */
+export function sameInvoice(a: Record<string, any>, b: Record<string, any>) {
+  const no = (r: Record<string, any>) => String(r.invoice_no ?? "").trim().toLowerCase();
+  if (!no(a) || no(a) === "unknown" || no(a) !== no(b) || String(a.kind) !== String(b.kind)) return false;
+  const g = (r: Record<string, any>) => String(r.gstin ?? "").trim().toUpperCase();
+  if (g(a) && g(b)) return g(a) === g(b);
+  return String(a.party ?? "").trim().toLowerCase() === String(b.party ?? "").trim().toLowerCase();
 }

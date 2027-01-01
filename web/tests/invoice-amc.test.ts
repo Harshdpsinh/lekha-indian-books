@@ -79,3 +79,34 @@ test("an invoice whose figures do not add up is held for review", () => {
   const r = extractInvoice(text, { gstin: "24AAAAA0000A1Z5" })!;
   assert.equal(r.needs_review, true);
 });
+
+test("KFintech layout: recipient block after the copy labels, tax table with 4-digit SAC and % rates", () => {
+  const text = [
+    "TAX INVOICE",
+    "See Rule 46 of the CGST rules, 2017",
+    "ORIGINAL FOR RECIPIENT",
+    "Details of Supplier of Service DUPLICATE FOR SUPPLIER",
+    "Name Test Distributor ( ARN-000000 )",
+    "DAIRY ROAD, TOWN Date : 04/12/2026",
+    "GUJARAT, 360000 Inv serial No. : EXTI/2026-27/001",
+    "GSTIN/Unique ID 24AAAAA0000A1Z5",
+    "Details of Recipient (Billed to)",
+    "Name EXAMPLE INDIA MUTUAL FUND",
+    "Address 30th Floor",
+    "GSTIN/Unique ID 27BBBBB1111B1Z6",
+    "Sr.No. Description of Services SAC Taxable Value CGST SGST IGST",
+    "Rate Amt Rate Amt Rate Amt",
+    "1 Distribution Commission for 9971 10000.00 0.00% 0.00 0.00% 0.00 18.00% 1800.00",
+    "Total 10000.00 0.00 0.00 1800.00",
+    "Total Invoice Value (In figure) 11800.00",
+  ].join("\n");
+  const r = extractInvoice(text, OWNER)!;
+  assert.equal(r.kind, "sale");
+  assert.equal(r.party, "EXAMPLE INDIA MUTUAL FUND");
+  assert.equal(r.invoice_no, "EXTI/2026-27/001");
+  assert.equal(r.invoice_date, "2026-12-04");
+  assert.equal(r.taxable_paise, 1000000);
+  assert.equal(r.igst_paise, 180000);
+  assert.equal(r.total_paise, 1180000);
+  assert.equal(r.needs_review, false);
+});

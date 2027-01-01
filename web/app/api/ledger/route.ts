@@ -12,6 +12,7 @@ import {
   type Row,
   type Table,
 } from "@/lib/store";
+import { sameInvoice } from "@/lib/auto-invoice";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -77,7 +78,8 @@ export async function POST(req: NextRequest) {
           const { user_id: _u, ...data } = raw;
           const keys = NATURAL_KEY[table];
           let i = data.id ? out.findIndex((x) => x.id === data.id) : -1;
-          if (i < 0 && keys) i = out.findIndex((x) => x.user_id === OWNER_ID && sameKey(x, data, keys));
+          if (i < 0 && table === "invoices") i = out.findIndex((x) => x.user_id === OWNER_ID && sameInvoice(x, data));
+          else if (i < 0 && keys) i = out.findIndex((x) => x.user_id === OWNER_ID && sameKey(x, data, keys));
           if (i >= 0) {
             if (onlyNew) {
               skipped++;

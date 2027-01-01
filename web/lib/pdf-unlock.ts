@@ -2,7 +2,7 @@
 // the browser except when the owner chooses to save one in the encrypted vault.
 export async function unlockPdf(file: File, passwords: string[], maxPages = 3) {
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+  if (typeof window !== "undefined") pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
   const candidates = [...new Set(["", ...passwords.filter(Boolean)])];
   const bytes = new Uint8Array(await file.arrayBuffer());
   for (const password of candidates) {

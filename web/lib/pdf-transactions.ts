@@ -1,8 +1,9 @@
 import type { ImportRow } from "./processing";
+import { parseBankPositioned, parseCardPositioned } from "./statement-layouts";
 
 export type PdfResult={rows:ImportRow[];issues:string[];format:string;opening_paise?:number|null;closing_paise?:number|null};
 type Cell={x:number;s:string};
-export type PositionedLine={y:number;cells:Cell[]};
+export type PositionedLine={y:number;cells:Cell[];page?:number};
 const DATE=/^\d{1,2}[.\/-]\d{1,2}[.\/-](?:\d{2}|\d{4})$/;
 function iso(raw:string):string|null {
  const m=raw.match(/^(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{2}|\d{4})$/);
@@ -72,7 +73,7 @@ export function parsePdfLines(lines:string[],kind:"bank"|"credit_card"|"upi"):Pd
  }
  if(skipped)issues.push(skipped+" dated rows were ambiguous and skipped.");
  if(rows.length)issues.push("PDF table interpretation requires comparison against source statement balances.");
- if(!rows.length)issues.push("No safely recognized transactions. Scanned/image PDFs require OCR.");
+ if(!rows.length)issues.push("No transactions recognised in this statement layout.");
  return {rows,issues,format:bank?"bank-three-column":"credit-card",opening_paise:bal.opening,closing_paise:bal.closing};
 }
 
@@ -145,10 +146,11 @@ export function parsePositionedBank(lines:PositionedLine[]):PdfResult{
  return {rows,issues,format:"bank-positioned-columns",opening_paise:opening,closing_paise:lastBalance};
 }
 
-export async function parsePdf(file:File,kind:"bank"|"credit_card"|"upi",password?:string):Promise<PdfResult>{
+/** Text of every page grouped into lines by y, as Lekha reads it (also used by tests). */
+export async function readPdfLines(data:Uint8Array,password?:string):Promise<{textLines:string[];positioned:PositionedLine[]}>{
  const pdfjs=await import("pdfjs-dist/legacy/build/pdf.mjs");
- pdfjs.GlobalWorkerOptions.workerSrc="/pdf.worker.min.mjs";
- const task=pdfjs.getDocument({data:new Uint8Array(await file.arrayBuffer()),password:password||undefined});
+ if(typeof window!=="undefined")pdfjs.GlobalWorkerOptions.workerSrc="/pdf.worker.min.mjs";
+ const task=pdfjs.getDocument({data,password:password||undefined,isEvalSupported:false,verbosity:0});
  let pdf:Awaited<typeof task.promise>;
  try{pdf=await task.promise}catch(e){
   if(e instanceof Error&&(e.name==="PasswordException"||/password/i.test(e.message)))throw new Error("PASSWORD_REQUIRED: Enter the PDF password and retry.");
@@ -168,11 +170,29 @@ export async function parsePdf(file:File,kind:"bank"|"credit_card"|"upi",passwor
    }
    for(const [y,cells] of [...ylines].sort((a,b)=>b[0]-a[0])){
     const sorted=cells.sort((a,b)=>a.x-b.x);
-    textLines.push(join(sorted));positioned.push({y,cells:sorted});
+    textLines.push(join(sorted));positioned.push({y,cells:sorted,page:p});
    }
   }
  }finally{await pdf.destroy()}
+ return {textLines,positioned};
+}
+
+export async function parsePdf(file:File,kind:"bank"|"credit_card"|"upi",password?:string):Promise<PdfResult>{
+ const {textLines,positioned}=await readPdfLines(new Uint8Array(await file.arrayBuffer()),password);
+ return parsePdfText(textLines,positioned,kind);
+}
+
+/** Layout-aware parsers first; the older generic readers only when they find nothing. */
+export function parsePdfText(textLines:string[],positioned:PositionedLine[],kind:"bank"|"credit_card"|"upi"):PdfResult{
+ if(!textLines.join("").trim())return {rows:[],issues:["No text found in this PDF. Scanned/image PDFs need OCR, which is not supported yet."],format:"no-text"};
  const printed=statementBalances(textLines,kind);
+ if(kind==="credit_card"){
+  const card=parseCardPositioned(positioned);
+  if(card.rows.length)return {...card,opening_paise:card.opening_paise??printed.opening,closing_paise:card.closing_paise??printed.closing};
+ }else{
+  const bank=parseBankPositioned(positioned);
+  if(bank.rows.length)return {...bank,opening_paise:printed.opening??bank.opening_paise,closing_paise:printed.closing??bank.closing_paise};
+ }
  if(kind==="bank"||kind==="upi"){
   const result=parsePositionedBank(positioned);
   if(result.rows.length)return {...result,opening_paise:printed.opening??result.opening_paise,closing_paise:printed.closing??result.closing_paise};
