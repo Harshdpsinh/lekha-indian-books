@@ -193,3 +193,5 @@ input.tiny { width: 70px; padding: 4px 6px; }
 input.small-input { padding: 4px 6px; width: 160px; }
 .cat-list { columns: 3 220px; column-gap: 24px; font-size: .86rem; }
 .cat-list div { break-inside: avoid; padding: 2px 0; }
+
+.row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }

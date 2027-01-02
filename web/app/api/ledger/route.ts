@@ -62,6 +62,23 @@ export async function POST(req: NextRequest) {
       return ok(Object.fromEntries(entries));
     }
 
+    if (q.action === "deleteDocument") {
+      const id = String(q.id || "");
+      if (!id || id.length > 100) return fail("Document id needed");
+      const docs = await readTable("documents");
+      const doc = docs.find((d) => d.id === id && d.user_id === OWNER_ID);
+      if (!doc) return fail("Document not found", 404);
+      const removeFrom = async (t: Table) =>
+        mutate(t, (rows) => {
+          const out = rows.filter((r) => !(r.user_id === OWNER_ID && r.source_document_id === id));
+          return { rows: out, result: rows.length - out.length };
+        });
+      const [txns, invoices] = [await removeFrom("transactions"), await removeFrom("invoices")];
+      await mutate("documents", (rows) => ({ rows: rows.filter((r) => r.id !== id) }));
+      if (doc.storage_path) await deleteFiles([doc.storage_path]).catch(() => undefined);
+      return ok({ transactions: txns, invoices });
+    }
+
     const table = q.table as Table;
     if (!TABLES.includes(table)) return fail("Unknown table");
 
@@ -121,22 +138,6 @@ export async function POST(req: NextRequest) {
         return { rows: out, result: rows.length - out.length };
       });
       return ok({ deleted: count });
-    }
-
-    if (q.action === "deleteDocument") {
-      const id = String(q.id || "");
-      const docs = await readTable("documents");
-      const doc = docs.find((d) => d.id === id && d.user_id === OWNER_ID);
-      if (!doc) return fail("Document not found", 404);
-      const removeFrom = async (t: Table) =>
-        mutate(t, (rows) => {
-          const out = rows.filter((r) => !(r.user_id === OWNER_ID && r.source_document_id === id));
-          return { rows: out, result: rows.length - out.length };
-        });
-      const [txns, invoices] = [await removeFrom("transactions"), await removeFrom("invoices")];
-      await mutate("documents", (rows) => ({ rows: rows.filter((r) => r.id !== id) }));
-      if (doc.storage_path) await deleteFiles([doc.storage_path]).catch(() => undefined);
-      return ok({ transactions: txns, invoices });
     }
 
     return fail("Unknown operation");

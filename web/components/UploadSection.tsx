@@ -64,6 +64,50 @@ export default function UploadSection({ data, reload }: { data: LedgerData; relo
     if (input.current) input.current.value = "";
   }
 
+  /** Reads stored files again with the current reader and replaces what was read from them before. */
+  async function reprocess(list: LedgerData["documents"]) {
+    if (!list.length || busy) return;
+    const what = list.length === 1 ? `"${list[0].name}"` : `all ${list.length} files in ${monthLabel(month)}`;
+    if (!confirm(`Read ${what} again? Entries read from ${list.length === 1 ? "it" : "them"} before are replaced by what Lekha reads now.`)) return;
+    setResults([]);
+    let saved: string[] = [];
+    try {
+      saved = (await api.vault("list")).passwords || [];
+    } catch {
+      /* vault optional */
+    }
+    const out: UploadResult[] = [];
+    let current = data;
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i];
+      setBusy(`Reading ${d.name} again (${i + 1} of ${list.length})…`);
+      let file: File;
+      try {
+        const blob = await api.downloadFile(d.storage_path);
+        file = new File([blob], d.name, { type: blob.type });
+      } catch (e) {
+        out.push({ file: d.name, ok: false, status: "Could not open the stored file, so nothing was changed: " + (e as Error).message, details: [] });
+        setResults([...out]);
+        continue;
+      }
+      try {
+        await api.deleteDocument(d.id);
+        current = (await reload()) || current;
+      } catch (e) {
+        out.push({ file: d.name, ok: false, status: "Could not replace the old entries, so nothing was changed: " + (e as Error).message, details: [] });
+        setResults([...out]);
+        continue;
+      }
+      const r = await ingestFile(file, { kind: "auto", entity: "auto", account: "", invoiceKind: "auto", password: "", remember: false, month: d.month }, current, saved).catch(
+        (e) => ({ file: d.name, ok: false, status: `The old entries were removed but reading failed (${String(e?.message || e)}). Upload ${d.name} again.`, details: [] }) as UploadResult,
+      );
+      out.push(r);
+      setResults([...out]);
+      current = (await reload()) || current;
+    }
+    setBusy("");
+  }
+
   async function removeDoc(id: string, name: string) {
     if (!confirm(`Delete "${name}" and everything read from it?`)) return;
     setBusy("Deleting…");
@@ -213,7 +257,14 @@ export default function UploadSection({ data, reload }: { data: LedgerData; relo
       {results.length > 0 && !busy && <ReviewQueue data={data} reload={reload} title="Choose categories for entries Lekha could not place" />}
 
       <div className="card">
-        <h3>Documents filed under {monthLabel(month)}</h3>
+        <div className="row-between">
+          <h3>Documents filed under {monthLabel(month)}</h3>
+          {docs.length > 0 && (
+            <button className="btn ghost" onClick={() => void reprocess(docs)} disabled={!!busy || closed} title="Read every file of this month again with the current reader">
+              Read all again
+            </button>
+          )}
+        </div>
         {docs.length === 0 ? (
           <p className="muted">Nothing uploaded for this month yet.</p>
         ) : (
@@ -263,7 +314,10 @@ export default function UploadSection({ data, reload }: { data: LedgerData; relo
                         {d.error ? <div className="small muted">{d.error}</div> : null}
                       </td>
                       <td>
-                        <button className="icon" title="Delete document and its records" onClick={() => void removeDoc(d.id, d.name)} disabled={!!busy}>
+                        <button className="icon" title="Read this file again" aria-label={`Read ${d.name} again`} onClick={() => void reprocess([d])} disabled={!!busy || closed}>
+                          ↻
+                        </button>
+                        <button className="icon" title="Delete document and its records" aria-label={`Delete ${d.name}`} onClick={() => void removeDoc(d.id, d.name)} disabled={!!busy}>
                           ✕
                         </button>
                       </td>
